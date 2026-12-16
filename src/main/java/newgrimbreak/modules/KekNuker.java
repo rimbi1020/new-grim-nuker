@@ -1008,38 +1008,16 @@ public class KekNuker extends Module {
     }
 
     private void captureFlatSplit() {
-        Direction progress = this.flatProgressDirection();
-        int min = Integer.MAX_VALUE;
-        int max = Integer.MIN_VALUE;
-
-        if (LitematicaCompat.isLoaded()) {
-            LitematicaCompat.PlacementBounds bounds = LitematicaCompat.get().getPlacementBounds();
-
-            if (bounds != null) {
-                int p1 = bounds.minX() * progress.getStepX() + bounds.minZ() * progress.getStepZ();
-                int p2 = bounds.maxX() * progress.getStepX() + bounds.maxZ() * progress.getStepZ();
-                min = Math.min(p1, p2);
-                max = Math.max(p1, p2);
-            }
-        }
-
-        if (min > max) {
-            for (BlockPos pos : this.nukerPositions) {
-                int proj = this.projection(pos, progress);
-                min = Math.min(min, proj);
-                max = Math.max(max, proj);
-            }
-        }
-
-        if (min > max) {
+        if (mc.player == null) {
             return;
         }
 
-        this.flatSplit = (min + max) / 2;
+        Direction progress = this.flatProgressDirection();
+        this.flatSplit = this.projection(mc.player.blockPosition(), progress);
         this.flatSplitCaptured = true;
 
         if (this.debugSplit.get()) {
-            this.info("split=%d range=%d..%d dir=%s mode=%s", this.flatSplit, min, max, progress.getSerializedName(), this.sortMode.get().name());
+            this.info("split=%d dir=%s mode=%s (player-relative)", this.flatSplit, progress.getSerializedName(), this.sortMode.get().name());
         }
     }
 
@@ -1102,17 +1080,8 @@ public class KekNuker extends Module {
         int px = mc.player.getBlockX();
         int py = mc.player.getBlockY();
         int pz = mc.player.getBlockZ();
-        int minY;
-        int maxY;
-        LitematicaCompat.PlacementBounds bounds = LitematicaCompat.get().getPlacementBounds();
-
-        if (bounds != null) {
-            minY = bounds.minY();
-            maxY = bounds.maxY();
-        } else {
-            minY = Math.max(mc.level.getMinY(), py - 32);
-            maxY = Math.min(mc.level.getMinY() + mc.level.getHeight() - 1, py + 32);
-        }
+        int minY = Math.max(mc.level.getMinY(), py - 48);
+        int maxY = Math.min(mc.level.getMinY() + mc.level.getHeight() - 1, py + 48);
 
         List<BlockPos> candidates = LitematicaCompat.get()
             .getWrongBlocksInBox(
