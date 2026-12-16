@@ -33,6 +33,10 @@ dependencies {
 
     // Meteor
     implementation(libs.meteor.client)
+
+    // Optional mods (compile only)
+    compileOnly(files("libs/litematica-fabric-26.3-0.29.1.jar"))
+    compileOnly(files("libs/malilib-fabric-26.3-0.30.2.jar"))
 }
 
 java {

@@ -4,7 +4,9 @@ import meteordevelopment.meteorclient.addons.MeteorAddon;
 import meteordevelopment.meteorclient.systems.modules.Category;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.render.DisplayItemUtils;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.world.item.Items;
+import newgrimbreak.compat.LitematicaCompat;
 import newgrimbreak.modules.KekMine;
 import newgrimbreak.modules.KekNuker;
 import com.mojang.logging.LogUtils;
@@ -17,6 +19,20 @@ public class NewGrimBreakAddon extends MeteorAddon {
     @Override
     public void onInitialize() {
         LOG.info("Initializing New Grim Break");
+
+        if (FabricLoader.getInstance().isModLoaded("litematica")) {
+            try {
+                LitematicaCompat.setInstance(
+                    (LitematicaCompat) Class.forName("newgrimbreak.compat.LitematicaCompatImpl")
+                        .getDeclaredConstructor()
+                        .newInstance()
+                );
+                LOG.info("LitematicaCompat initialized");
+            } catch (Throwable t) {
+                LOG.error("Failed to initialize LitematicaCompat - is Malilib installed?", t);
+            }
+        }
+
         Modules.get().add(new KekMine());
         Modules.get().add(new KekNuker());
     }

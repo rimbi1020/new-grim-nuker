@@ -9,6 +9,9 @@ import java.util.Map;
 
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.pathing.IPathManager;
+import meteordevelopment.meteorclient.pathing.NopPathManager;
+import meteordevelopment.meteorclient.pathing.PathManagers;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.BlockListSetting;
 import meteordevelopment.meteorclient.settings.BoolSetting;
@@ -24,32 +27,46 @@ import meteordevelopment.meteorclient.utils.world.BlockUtils;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.BlockPos.MutableBlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import newgrimbreak.NewGrimBreakAddon;
+import newgrimbreak.compat.LitematicaCompat;
 
 public class KekNuker extends Module {
     private static final Minecraft mc = Minecraft.getInstance();
 
     public enum NukerMode {
         Normal,
-        Flat
+        Flat,
+        Litematica
     }
 
     private enum LayerType {
         Flatten,
-        All
+        All,
+        LitematicaLayers
     }
 
     private enum SortMode {
         None,
         Efficient,
         Closest,
+        Furthest,
         TopDown,
-        BottomUp
+        BottomUp,
+        FlatFromRight,
+        FlatFromLeft,
+        FlatFromFront,
+        FlatFromBack;
+
+        private boolean isFlatSchem() {
+            return this == FlatFromRight || this == FlatFromLeft || this == FlatFromFront || this == FlatFromBack;
+        }
     }
 
     private enum Shape {
@@ -70,6 +87,7 @@ public class KekNuker extends Module {
     }
 
     private final SettingGroup sgGeneral = this.settings.getDefaultGroup();
+    private final SettingGroup sgPathfind = this.settings.createGroup("Pathfind");
     private final SettingGroup sgFlat = this.settings.createGroup("Flat");
     private final SettingGroup sgRender = this.settings.createGroup("Render");
 
@@ -77,7 +95,7 @@ public class KekNuker extends Module {
         .add(
             new EnumSetting.Builder<NukerMode>()
                 .name("nuker-mode")
-                .description("Normal mines around you. Flat sweeps the layer at your feet in alternating rows.")
+                .description("Normal mines around you. Flat sweeps one layer at your feet. Litematica mines blocks that differ from the loaded schematic.")
                 .defaultValue(NukerMode.Normal)
                 .build()
         );
@@ -119,9 +137,40 @@ public class KekNuker extends Module {
         .add(
             new EnumSetting.Builder<LayerType>()
                 .name("layer-type")
-                .description("Flatten ignores blocks below your feet.")
+                .description("Flatten ignores blocks below your feet. LitematicaLayers only mines inside the Litematica render layer.")
                 .defaultValue(LayerType.Flatten)
-                .visible(() -> this.nukerMode.get() == NukerMode.Normal)
+                .visible(() -> this.nukerMode.get() != NukerMode.Flat)
+                .build()
+        );
+
+    private final Setting<Boolean> pathfind = this.sgPathfind
+        .add(
+            new BoolSetting.Builder()
+                .name("auto-pathfind")
+                .description("Automatically pathfinds when no blocks are in range. Forced on while a flat schem sort mode is selected.")
+                .defaultValue(false)
+                .build()
+        );
+
+    private final Setting<Integer> pathfindChunkRange = this.sgPathfind
+        .add(
+            new IntSetting.Builder()
+                .name("pathfind-chunk-range")
+                .description("Maximum range in chunks the pathfinder can scan for more blocks to break.")
+                .defaultValue(4)
+                .min(0)
+                .sliderMax(8)
+                .build()
+        );
+
+    private final Setting<Integer> chunksPerTick = this.sgPathfind
+        .add(
+            new IntSetting.Builder()
+                .name("chunks-per-tick")
+                .description("How many chunks to scan per tick when searching for more blocks.")
+                .defaultValue(2)
+                .min(1)
+                .sliderMax(8)
                 .build()
         );
 
@@ -129,9 +178,30 @@ public class KekNuker extends Module {
         .add(
             new EnumSetting.Builder<SortMode>()
                 .name("sort-mode")
-                .description("Target order for Normal mode.")
+                .description("Target order. Flat schem modes sort Litematica targets in rows from the chosen side and force pathfinding.")
                 .defaultValue(SortMode.Efficient)
-                .visible(() -> this.nukerMode.get() == NukerMode.Normal)
+                .onChanged(mode -> {
+                    if (!mode.isFlatSchem()) {
+                        return;
+                    }
+
+                    this.captureFlatDirection();
+                    this.pathfind.set(true);
+
+                    if (LitematicaCompat.isLoaded() && this.nukerMode.get() != NukerMode.Litematica) {
+                        this.nukerMode.set(NukerMode.Litematica);
+                    }
+                })
+                .build()
+        );
+
+    private final Setting<Boolean> flatSkipRow = this.sgGeneral
+        .add(
+            new BoolSetting.Builder()
+                .name("skip-standing-row")
+                .description("Flat schem sorts do not mine the row you are standing on; it gets mined after you path to the next row.")
+                .defaultValue(true)
+                .visible(() -> this.sortMode.get().isFlatSchem())
                 .build()
         );
 
@@ -150,6 +220,16 @@ public class KekNuker extends Module {
                 .name("avoid-spilling-liquid")
                 .description("Skips blocks touching a liquid.")
                 .defaultValue(true)
+                .build()
+        );
+
+    private final Setting<Boolean> ignoreAir = this.sgGeneral
+        .add(
+            new BoolSetting.Builder()
+                .name("ignore-air")
+                .description("Ignores air blocks in the schematic.")
+                .defaultValue(false)
+                .visible(() -> LitematicaCompat.isLoaded() && this.nukerMode.get() == NukerMode.Litematica)
                 .build()
         );
 
@@ -225,31 +305,50 @@ public class KekNuker extends Module {
                 .build()
         );
 
+    private final List<BlockPos> nukerPositions = new ArrayList<>();
     private final List<BlockPos> blocksToBreak = new ArrayList<>();
     private final Map<BlockPos, Integer> recentBreakAttempts = new HashMap<>();
 
     private int currentTick;
     private boolean flatSweepX = true;
+    private Direction flatForward = Direction.NORTH;
+    private Direction flatRight = Direction.EAST;
+
+    private int chunkScanRadius = -1;
+    private int chunkScanRingIndex;
+    private BlockPos chunkScanGoal;
+    private BlockPos chunkScanRingBest;
+    private boolean wasBreaking;
 
     public KekNuker() {
-        super(NewGrimBreakAddon.CATEGORY, "kek-nuker-port", "Kek Nuker ported from Musheor. Mines blocks in a radius and can sweep a flat layer in alternating rows.");
+        super(NewGrimBreakAddon.CATEGORY, "kek-nuker-port", "Kek Nuker ported from Musheor. Mines blocks in a radius, a flat layer, or wrong Litematica blocks with row-based sorting and pathfinding.");
     }
 
     @Override
     public void onActivate() {
         this.recentBreakAttempts.clear();
+        this.nukerPositions.clear();
         this.blocksToBreak.clear();
         this.currentTick = 0;
+        this.wasBreaking = false;
+        this.resetPathfinding();
+        this.captureFlatDirection();
         this.updateFlatAxis();
     }
 
     @Override
     public void onDeactivate() {
-        this.recentBreakAttempts.clear();
+        this.nukerPositions.clear();
         this.blocksToBreak.clear();
 
         if (KekMine.kekStance != null) {
             KekMine.kekStance.queue.clear();
+        }
+
+        this.resetPathfinding();
+
+        if (this.isPathfindEnabled()) {
+            this.cancelPathing();
         }
     }
 
@@ -269,53 +368,23 @@ public class KekNuker extends Module {
             entry -> mc.level.getBlockState(entry.getKey()).isAir() || this.currentTick - entry.getValue() > timeout
         );
 
-        this.rebuildTargets();
-
-        if (this.blocksToBreak.isEmpty()) {
+        if (this.nukerMode.get() == NukerMode.Litematica && !LitematicaCompat.isLoaded()) {
+            this.warning("Litematica is not installed. Install Litematica or switch to another mode.");
+            this.toggle();
             return;
         }
 
-        int count = 0;
+        this.rebuildTargets();
 
-        for (BlockPos pos : this.blocksToBreak) {
-            if (this.recentBreakAttempts.containsKey(pos)) {
-                continue;
-            }
-
-            BlockState state = mc.level.getBlockState(pos);
-
-            if (KekMine.kekStance != null && KekMine.kekStance.isActive()) {
-                Direction dir = closestFace(mc.player.getEyePosition(), pos);
-                KekMine.MineContext context = new KekMine.MineContext(pos, state, true);
-
-                if (context.isInstaBreakable) {
-                    KekMine.instantKekBlock(pos, dir, false);
-                    count++;
-                } else {
-                    KekMine.kekStance.handleBlockClick(pos, state, dir, false);
-                }
-
-                this.recentBreakAttempts.put(pos, this.currentTick);
-            } else {
-                if (KekMine.kekStance != null) {
-                    KekMine.kekStance.swapToBestTool(pos);
-                }
-
-                BlockUtils.breakBlock(pos, true);
-                count++;
-                this.recentBreakAttempts.put(pos, this.currentTick);
-
-                if (!BlockUtils.canInstaBreak(pos)) {
-                    break;
-                }
-            }
-
-            if (count >= this.bpt.get()) {
-                break;
-            }
+        if (this.blocksToBreak.isEmpty() && this.isPathfindEnabled()) {
+            this.tickPathfinding();
         }
 
-        this.resortQueue();
+        if (!this.blocksToBreak.isEmpty()) {
+            this.wasBreaking = true;
+            this.mineTargets();
+            this.resortQueue();
+        }
     }
 
     @EventHandler
@@ -338,6 +407,451 @@ public class KekNuker extends Module {
         }
     }
 
+    private void rebuildTargets() {
+        this.nukerPositions.clear();
+        this.blocksToBreak.clear();
+
+        switch (this.nukerMode.get()) {
+            case Normal -> this.nukerPositions.addAll(getRadius(this.shape.get(), this.range.get()));
+            case Flat -> this.addFlatPositions();
+            case Litematica -> {
+                if (LitematicaCompat.isLoaded()) {
+                    this.nukerPositions.addAll(
+                        LitematicaCompat.get().getWrongSchematicBlocks(this.range.get(), this.ignoreAir.get())
+                    );
+                }
+            }
+        }
+
+        Vec3 eye = mc.player.getEyePosition();
+        double rangeSq = this.range.get() * this.range.get();
+
+        for (BlockPos pos : this.nukerPositions) {
+            BlockState state = mc.level.getBlockState(pos);
+
+            if (state.isAir() || !state.getFluidState().isEmpty() || !BlockUtils.canBreak(pos)) {
+                continue;
+            }
+
+            if (!this.applyLayerFilter(pos)) {
+                continue;
+            }
+
+            if (this.avoidSpillingLiquid.get() && this.isLiquidTouching(pos)) {
+                continue;
+            }
+
+            if (!this.applyListFilter(state)) {
+                continue;
+            }
+
+            if (closestDistanceSq(eye, pos) > rangeSq) {
+                continue;
+            }
+
+            if (this.isFlatSchemFiltered(pos)) {
+                continue;
+            }
+
+            this.blocksToBreak.add(pos);
+        }
+
+        if (this.nukerMode.get() == NukerMode.Flat) {
+            this.sortFlat(this.blocksToBreak);
+        } else {
+            this.applySortMode(this.blocksToBreak);
+        }
+
+        this.applyBelowFeetLast(this.blocksToBreak);
+    }
+
+    private void addFlatPositions() {
+        BlockPos playerPos = mc.player.blockPosition();
+        int y = playerPos.getY() + this.flatYOffset.get();
+        int blockRadius = (int) Math.ceil(this.range.get());
+        double rangeSq = this.range.get() * this.range.get();
+
+        for (int dx = -blockRadius; dx <= blockRadius; dx++) {
+            for (int dz = -blockRadius; dz <= blockRadius; dz++) {
+                if (dx * dx + dz * dz > rangeSq) {
+                    continue;
+                }
+
+                this.nukerPositions.add(new BlockPos(playerPos.getX() + dx, y, playerPos.getZ() + dz));
+            }
+        }
+    }
+
+    private void mineTargets() {
+        Vec3 eye = mc.player.getEyePosition();
+        boolean kekMineActive = KekMine.kekStance != null && KekMine.kekStance.isActive();
+        int count = 0;
+
+        for (BlockPos pos : this.blocksToBreak) {
+            if (this.recentBreakAttempts.containsKey(pos)) {
+                continue;
+            }
+
+            BlockState state = mc.level.getBlockState(pos);
+            Direction face = closestFace(eye, pos);
+
+            if (kekMineActive) {
+                if (!KekMine.kekStance.canBreak()) {
+                    KekMine.MineContext context = new KekMine.MineContext(pos, state, true);
+
+                    if (context.isInstaBreakable) {
+                        KekMine.instantKekBlock(pos, face, false);
+                        count++;
+                    } else {
+                        KekMine.kekStance.handleBlockClick(pos, state, face, false);
+                    }
+
+                    this.recentBreakAttempts.put(pos, this.currentTick);
+                }
+            } else {
+                if (KekMine.kekStance != null) {
+                    KekMine.kekStance.swapToBestTool(pos);
+                }
+
+                BlockUtils.breakBlock(pos, true);
+                count++;
+
+                if (!BlockUtils.canInstaBreak(pos)) {
+                    break;
+                }
+            }
+
+            if (count >= this.bpt.get()) {
+                break;
+            }
+        }
+    }
+
+    private void resortQueue() {
+        if (KekMine.kekStance == null || !KekMine.kekStance.isActive() || KekMine.kekStance.queue.isEmpty()) {
+            return;
+        }
+
+        List<BlockPos> queueList = new ArrayList<>(KekMine.kekStance.queue);
+
+        if (this.nukerMode.get() == NukerMode.Flat) {
+            this.sortFlat(queueList);
+        } else {
+            this.applySortMode(queueList);
+        }
+
+        this.applyBelowFeetLast(queueList);
+
+        if (this.sortMode.get().isFlatSchem() && this.flatSkipRow.get()) {
+            queueList.removeIf(this::isFlatSchemFiltered);
+        }
+
+        KekMine.kekStance.queue.clear();
+        KekMine.kekStance.queue.addAll(queueList);
+    }
+
+    private boolean isPathfindEnabled() {
+        return this.pathfind.get() || this.sortMode.get().isFlatSchem();
+    }
+
+    private boolean isPathfindingAvailable() {
+        return !(PathManagers.get() instanceof NopPathManager);
+    }
+
+    private void tickPathfinding() {
+        if (!this.isPathfindingAvailable()) {
+            return;
+        }
+
+        if (this.wasBreaking) {
+            this.wasBreaking = false;
+            this.resetPathfinding();
+        }
+
+        if (this.chunkScanGoal != null) {
+            if (closestDistanceSq(mc.player.getEyePosition(), this.chunkScanGoal) <= this.range.get() * this.range.get()) {
+                this.cancelPathing();
+                this.chunkScanGoal = null;
+                this.chunkScanRingBest = null;
+                this.chunkScanRadius = 0;
+                this.chunkScanRingIndex = 0;
+            } else if (!PathManagers.get().isPathing()) {
+                BlockPos standPos = this.findStandingPosForCandidate(this.chunkScanGoal);
+
+                if (standPos == null) {
+                    this.chunkScanGoal = null;
+                    this.chunkScanRingBest = null;
+                } else {
+                    this.pathNear(standPos);
+                }
+            }
+
+            return;
+        }
+
+        if (this.chunkScanRadius == -1) {
+            this.chunkScanRadius = 0;
+            this.chunkScanRingIndex = 0;
+        }
+
+        int maxChunkRadius = this.pathfindChunkRange.get();
+        ChunkPos playerChunk = mc.player.chunkPosition();
+
+        for (int i = 0; i < this.chunksPerTick.get() && this.chunkScanRadius <= maxChunkRadius && this.chunkScanGoal == null; i++) {
+            ChunkPos toScan = this.getChunkInRing(playerChunk, this.chunkScanRadius, this.chunkScanRingIndex);
+            BlockPos candidate = this.scanChunkForBreakTarget(toScan);
+
+            if (candidate != null
+                && (this.chunkScanRingBest == null || this.distanceSq(candidate) < this.distanceSq(this.chunkScanRingBest))) {
+                this.chunkScanRingBest = candidate;
+            }
+
+            int ringSize = this.chunkScanRadius == 0 ? 1 : 8 * this.chunkScanRadius;
+            this.chunkScanRingIndex++;
+
+            if (this.chunkScanRingIndex >= ringSize) {
+                this.chunkScanRingIndex = 0;
+                this.chunkScanRadius++;
+
+                if (this.chunkScanRingBest != null) {
+                    BlockPos standPos = this.findStandingPosForCandidate(this.chunkScanRingBest);
+
+                    if (standPos != null) {
+                        this.chunkScanGoal = this.chunkScanRingBest;
+                        this.pathNear(standPos);
+                    }
+
+                    this.chunkScanRingBest = null;
+                }
+            }
+        }
+    }
+
+    private BlockPos scanChunkForBreakTarget(ChunkPos chunk) {
+        if (mc.level == null || mc.player == null) {
+            return null;
+        }
+
+        if (!mc.level.hasChunk(chunk.x(), chunk.z())) {
+            return null;
+        }
+
+        int minX = chunk.getMinBlockX();
+        int maxX = chunk.getMaxBlockX();
+        int minZ = chunk.getMinBlockZ();
+        int maxZ = chunk.getMaxBlockZ();
+        double px = mc.player.getX();
+        double py = mc.player.getY();
+        double pz = mc.player.getZ();
+        BlockPos closest = null;
+        double closestDist = Double.MAX_VALUE;
+
+        if (this.nukerMode.get() == NukerMode.Litematica) {
+            if (!LitematicaCompat.isLoaded()) {
+                return null;
+            }
+
+            int minY = mc.level.getMinY();
+            int maxY = mc.level.getMinY() + mc.level.getHeight() - 1;
+            List<BlockPos> candidates = LitematicaCompat.get()
+                .getWrongBlocksInBox(
+                    new BlockPos(minX, minY, minZ),
+                    new BlockPos(maxX, maxY, maxZ),
+                    this.ignoreAir.get(),
+                    64
+                );
+
+            for (BlockPos pos : candidates) {
+                BlockState state = mc.level.getBlockState(pos);
+
+                if (state.isAir() || !state.getFluidState().isEmpty() || !BlockUtils.canBreak(pos)) {
+                    continue;
+                }
+
+                if (!this.applyLayerFilter(pos)
+                    || this.avoidSpillingLiquid.get() && this.isLiquidTouching(pos)
+                    || !this.applyListFilter(state)
+                    || this.isFlatSchemFiltered(pos)
+                    || !this.hasGroundBelow(pos, 8)) {
+                    continue;
+                }
+
+                double dist = pos.distToLowCornerSqr(px, py, pz);
+
+                if (dist < closestDist) {
+                    closestDist = dist;
+                    closest = pos;
+                }
+            }
+
+            return closest;
+        }
+
+        int feetY = mc.player.blockPosition().getY();
+        int r = (int) Math.ceil(this.range.get());
+        int minY;
+        int maxY;
+
+        if (this.nukerMode.get() == NukerMode.Flat) {
+            minY = feetY + this.flatYOffset.get();
+            maxY = minY;
+        } else {
+            minY = this.layerType.get() == LayerType.Flatten ? feetY : Math.max(mc.level.getMinY(), feetY - r);
+            maxY = Math.min(mc.level.getMinY() + mc.level.getHeight() - 1, feetY + r);
+        }
+
+        MutableBlockPos mpos = new MutableBlockPos();
+
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int y = minY; y <= maxY; y++) {
+                    mpos.set(x, y, z);
+                    BlockState state = mc.level.getBlockState(mpos);
+
+                    if (state.isAir() || !state.getFluidState().isEmpty() || !BlockUtils.canBreak(mpos)) {
+                        continue;
+                    }
+
+                    if (this.avoidSpillingLiquid.get() && this.isLiquidTouching(mpos)) {
+                        continue;
+                    }
+
+                    if (!this.applyLayerFilter(mpos)
+                        || !this.applyListFilter(state)
+                        || this.isFlatSchemFiltered(mpos)
+                        || !this.hasGroundBelow(mpos, 8)) {
+                        continue;
+                    }
+
+                    double dist = mpos.distToLowCornerSqr(px, py, pz);
+
+                    if (dist < closestDist) {
+                        closestDist = dist;
+                        closest = mpos.immutable();
+                    }
+                }
+            }
+        }
+
+        return closest;
+    }
+
+    private BlockPos findStandingPosForCandidate(BlockPos candidate) {
+        int playerY = mc.player.getBlockY();
+        int r = (int) Math.ceil(this.range.get());
+        double rangeSq = this.range.get() * this.range.get();
+        int dy = playerY - candidate.getY();
+
+        if (dy * dy > rangeSq) {
+            return null;
+        }
+
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        MutableBlockPos standMut = new MutableBlockPos();
+        MutableBlockPos groundMut = new MutableBlockPos();
+
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                if (dx * dx + dy * dy + dz * dz > rangeSq) {
+                    continue;
+                }
+
+                int sx = candidate.getX() + dx;
+                int sz = candidate.getZ() + dz;
+                groundMut.set(sx, playerY - 1, sz);
+                BlockState ground = mc.level.getBlockState(groundMut);
+
+                if (!ground.isAir() && ground.getFluidState().isEmpty()) {
+                    standMut.set(sx, playerY, sz);
+                    double dist = standMut.distSqr(candidate);
+
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = standMut.immutable();
+                    }
+                }
+            }
+        }
+
+        return best;
+    }
+
+    private boolean hasGroundBelow(BlockPos pos, int depth) {
+        int bottom = mc.level.getMinY();
+
+        for (int dy = 1; dy <= depth; dy++) {
+            int y = pos.getY() - dy;
+
+            if (y <= bottom) {
+                break;
+            }
+
+            BlockState state = mc.level.getBlockState(new BlockPos(pos.getX(), y, pos.getZ()));
+
+            if (!state.isAir() && state.getFluidState().isEmpty()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private boolean applyLayerFilter(BlockPos pos) {
+        if (this.nukerMode.get() == NukerMode.Flat) {
+            return true;
+        }
+
+        if (this.nukerMode.get() == NukerMode.Litematica
+            && this.sortMode.get().isFlatSchem()
+            && this.layerType.get() == LayerType.Flatten) {
+            return true;
+        }
+
+        return switch (this.layerType.get()) {
+            case Flatten -> pos.getY() >= mc.player.blockPosition().getY();
+            case All -> true;
+            case LitematicaLayers ->
+                !LitematicaCompat.isLoaded() || LitematicaCompat.get().isPositionInRenderLayer(pos);
+        };
+    }
+
+    private boolean applyListFilter(BlockState state) {
+        return switch (this.listMode.get()) {
+            case Whitelist -> this.whitelist.get().contains(state.getBlock());
+            case Blacklist -> !this.blacklist.get().contains(state.getBlock());
+            case None -> true;
+        };
+    }
+
+    private boolean isFlatSchemFiltered(BlockPos pos) {
+        if (!this.sortMode.get().isFlatSchem() || !this.flatSkipRow.get()) {
+            return false;
+        }
+
+        Direction progress = this.flatProgressDirection();
+        return this.projection(pos, progress) == this.projection(mc.player.blockPosition(), progress);
+    }
+
+    private Direction flatProgressDirection() {
+        SortMode mode = this.sortMode.get();
+        return mode == SortMode.FlatFromRight || mode == SortMode.FlatFromLeft ? this.flatRight : this.flatForward;
+    }
+
+    private int projection(BlockPos pos, Direction direction) {
+        return pos.getX() * direction.getStepX() + pos.getZ() * direction.getStepZ();
+    }
+
+    private void captureFlatDirection() {
+        if (mc.player == null) {
+            return;
+        }
+
+        Direction facing = mc.player.getDirection();
+        this.flatForward = facing;
+        this.flatRight = facing.getClockWise();
+    }
+
     private void updateFlatAxis() {
         if (mc.player == null) {
             return;
@@ -352,114 +866,57 @@ public class KekNuker extends Module {
         };
     }
 
-    private void rebuildTargets() {
-        this.blocksToBreak.clear();
+    private ChunkPos getChunkInRing(ChunkPos center, int radius, int index) {
+        if (radius == 0) {
+            return center;
+        }
 
-        if (this.nukerMode.get() == NukerMode.Flat) {
-            this.rebuildFlatTargets();
-            this.sortFlat(this.blocksToBreak);
-        } else {
-            this.rebuildNormalTargets();
-            this.applySortMode(this.blocksToBreak);
-            this.applyBelowFeetLast(this.blocksToBreak);
+        int cx = center.x();
+        int cz = center.z();
+
+        if (index < 2 * radius + 1) {
+            return new ChunkPos(cx - radius + index, cz - radius);
+        }
+
+        index -= 2 * radius + 1;
+
+        if (index < 2 * radius) {
+            return new ChunkPos(cx + radius, cz - radius + 1 + index);
+        }
+
+        index -= 2 * radius;
+
+        if (index < 2 * radius) {
+            return new ChunkPos(cx + radius - 1 - index, cz + radius);
+        }
+
+        index -= 2 * radius;
+        return new ChunkPos(cx - radius, cz + radius - 1 - index);
+    }
+
+    private double distanceSq(BlockPos pos) {
+        return mc.player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+    }
+
+    private void pathNear(BlockPos pos) {
+        if (this.isPathfindingAvailable()) {
+            PathManagers.get().moveTo(pos);
         }
     }
 
-    private void rebuildNormalTargets() {
-        Vec3 eye = mc.player.getEyePosition();
-        int blockRadius = (int) Math.ceil(this.range.get());
-        double rangeSq = this.range.get() * this.range.get();
-        int feetY = mc.player.blockPosition().getY();
+    private void cancelPathing() {
+        IPathManager pathManager = PathManagers.get();
 
-        for (int x = -blockRadius; x < blockRadius; x++) {
-            for (int y = -blockRadius; y < blockRadius; y++) {
-                for (int z = -blockRadius; z < blockRadius; z++) {
-                    BlockPos pos = BlockPos.containing(eye.x + x, eye.y + y, eye.z + z);
-
-                    if (this.shape.get() == Shape.Sphere && closestDistanceSq(eye, pos) > rangeSq) {
-                        continue;
-                    }
-
-                    if (this.layerType.get() == LayerType.Flatten && pos.getY() < feetY) {
-                        continue;
-                    }
-
-                    if (this.isValidTarget(pos)) {
-                        this.blocksToBreak.add(pos);
-                    }
-                }
-            }
+        if (this.isPathfindingAvailable() && pathManager.isPathing()) {
+            pathManager.stop();
         }
     }
 
-    private void rebuildFlatTargets() {
-        BlockPos playerPos = mc.player.blockPosition();
-        int y = playerPos.getY() + this.flatYOffset.get();
-        int blockRadius = (int) Math.ceil(this.range.get());
-        double rangeSq = this.range.get() * this.range.get();
-
-        for (int dx = -blockRadius; dx <= blockRadius; dx++) {
-            for (int dz = -blockRadius; dz <= blockRadius; dz++) {
-                if (dx * dx + dz * dz > rangeSq) {
-                    continue;
-                }
-
-                BlockPos pos = new BlockPos(playerPos.getX() + dx, y, playerPos.getZ() + dz);
-
-                if (this.isValidTarget(pos)) {
-                    this.blocksToBreak.add(pos);
-                }
-            }
-        }
-    }
-
-    private boolean isValidTarget(BlockPos pos) {
-        BlockState state = mc.level.getBlockState(pos);
-
-        if (state.isAir() || !state.getFluidState().isEmpty() || !BlockUtils.canBreak(pos)) {
-            return false;
-        }
-
-        if (this.avoidSpillingLiquid.get() && this.isLiquidTouching(pos)) {
-            return false;
-        }
-
-        if (this.listMode.get() == ListMode.Whitelist && !this.whitelist.get().contains(state.getBlock())) {
-            return false;
-        }
-
-        return this.listMode.get() != ListMode.Blacklist || !this.blacklist.get().contains(state.getBlock());
-    }
-
-    private boolean isLiquidTouching(BlockPos pos) {
-        for (Direction dir : Direction.values()) {
-            if (!mc.level.getFluidState(pos.relative(dir)).isEmpty()) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private void resortQueue() {
-        KekMine kekMine = KekMine.kekStance;
-
-        if (kekMine == null || !kekMine.isActive() || kekMine.queue.isEmpty()) {
-            return;
-        }
-
-        List<BlockPos> queueList = new ArrayList<>(kekMine.queue);
-
-        if (this.nukerMode.get() == NukerMode.Flat) {
-            this.sortFlat(queueList);
-        } else {
-            this.applySortMode(queueList);
-        }
-
-        this.applyBelowFeetLast(queueList);
-
-        kekMine.queue.clear();
-        kekMine.queue.addAll(queueList);
+    private void resetPathfinding() {
+        this.chunkScanRadius = -1;
+        this.chunkScanRingIndex = 0;
+        this.chunkScanGoal = null;
+        this.chunkScanRingBest = null;
     }
 
     private void sortFlat(List<BlockPos> list) {
@@ -508,16 +965,58 @@ public class KekNuker extends Module {
         list.addAll(sorted);
     }
 
+    private void sortFlatSchem(List<BlockPos> list) {
+        if (list.isEmpty()) {
+            return;
+        }
+
+        SortMode mode = this.sortMode.get();
+        boolean progressIsRight = mode == SortMode.FlatFromRight || mode == SortMode.FlatFromLeft;
+        Direction progress = progressIsRight ? this.flatRight : this.flatForward;
+        Direction rowAxis = progressIsRight ? this.flatForward : this.flatRight;
+        boolean ascending = mode == SortMode.FlatFromLeft || mode == SortMode.FlatFromBack;
+        Map<Integer, List<BlockPos>> rows = new HashMap<>();
+
+        for (BlockPos pos : list) {
+            rows.computeIfAbsent(this.projection(pos, progress), key -> new ArrayList<>()).add(pos);
+        }
+
+        List<Integer> rowKeys = new ArrayList<>(rows.keySet());
+        rowKeys.sort(ascending ? Comparator.naturalOrder() : Comparator.reverseOrder());
+
+        List<BlockPos> sorted = new ArrayList<>(list.size());
+        boolean reverse = false;
+
+        for (int row : rowKeys) {
+            List<BlockPos> rowList = rows.get(row);
+            rowList.sort(Comparator.comparingInt(pos -> this.projection(pos, rowAxis)));
+
+            if (reverse) {
+                Collections.reverse(rowList);
+            }
+
+            sorted.addAll(rowList);
+            reverse = !reverse;
+        }
+
+        list.clear();
+        list.addAll(sorted);
+    }
+
     private void applySortMode(List<BlockPos> list) {
         switch (this.sortMode.get()) {
             case None -> {
             }
+            case Efficient -> this.sortEfficient(list);
             case Closest -> list.sort(
                 Comparator.comparingDouble(pos -> mc.player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5))
             );
+            case Furthest -> list.sort(
+                Comparator.comparingDouble((BlockPos pos) -> -mc.player.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5))
+            );
             case TopDown -> list.sort(Comparator.comparingInt((BlockPos pos) -> pos.getY()).reversed());
             case BottomUp -> list.sort(Comparator.comparingInt(BlockPos::getY));
-            case Efficient -> this.sortEfficient(list);
+            case FlatFromRight, FlatFromLeft, FlatFromFront, FlatFromBack -> this.sortFlatSchem(list);
         }
     }
 
@@ -561,34 +1060,71 @@ public class KekNuker extends Module {
         list.addAll(below);
     }
 
-    private static Direction closestFace(Vec3 eye, BlockPos pos) {
-        Direction best = null;
-        double bestDist = Double.MAX_VALUE;
-
+    private boolean isLiquidTouching(BlockPos pos) {
         for (Direction dir : Direction.values()) {
-            Vec3 face = Vec3.atCenterOf(pos).add(
-                dir.getStepX() * 0.5,
-                dir.getStepY() * 0.5,
-                dir.getStepZ() * 0.5
-            );
-            double dist = eye.distanceToSqr(face);
-
-            if (dist < bestDist) {
-                bestDist = dist;
-                best = dir;
+            if (dir != Direction.DOWN && !mc.level.getFluidState(pos.relative(dir)).isEmpty()) {
+                return true;
             }
         }
 
-        return best != null ? best : Direction.UP;
+        return false;
+    }
+
+    private static List<BlockPos> getRadius(Shape shape, double radius) {
+        List<BlockPos> positions = new ArrayList<>();
+        Vec3 eyePos = mc.player.getEyePosition();
+        int blockRadius = (int) Math.ceil(radius);
+
+        for (int x = -blockRadius; x < blockRadius; x++) {
+            for (int y = -blockRadius; y < blockRadius; y++) {
+                for (int z = -blockRadius; z < blockRadius; z++) {
+                    BlockPos pos = BlockPos.containing(eyePos.x + x, eyePos.y + y, eyePos.z + z);
+
+                    if (!BlockUtils.canBreak(pos)) {
+                        continue;
+                    }
+
+                    if (shape == Shape.Sphere) {
+                        if (closestDistanceSq(eyePos, pos) <= radius * radius) {
+                            positions.add(pos);
+                        }
+                    } else {
+                        positions.add(pos);
+                    }
+                }
+            }
+        }
+
+        return positions;
+    }
+
+    private static Direction closestFace(Vec3 eye, BlockPos pos) {
+        double dx = eye.x - (pos.getX() + 0.5);
+        double dy = eye.y - (pos.getY() + 0.5);
+        double dz = eye.z - (pos.getZ() + 0.5);
+        double adx = Math.abs(dx);
+        double ady = Math.abs(dy);
+        double adz = Math.abs(dz);
+
+        if (adx >= ady && adx >= adz) {
+            return dx > 0.0 ? Direction.EAST : Direction.WEST;
+        } else if (ady >= adz) {
+            return dy > 0.0 ? Direction.UP : Direction.DOWN;
+        } else {
+            return dz > 0.0 ? Direction.SOUTH : Direction.NORTH;
+        }
     }
 
     private static double closestDistanceSq(Vec3 eye, BlockPos pos) {
-        double dx = Math.max(Math.max(pos.getX() - eye.x, 0.0), eye.x - (pos.getX() + 1.0));
-        double dy = Math.max(Math.max(pos.getY() - eye.y, 0.0), eye.y - (pos.getY() + 1.0));
-        double dz = Math.max(Math.max(pos.getZ() - eye.z, 0.0), eye.z - (pos.getZ() + 1.0));
+        double cx = Math.max(pos.getX(), Math.min(eye.x, pos.getX() + 1.0));
+        double cy = Math.max(pos.getY(), Math.min(eye.y, pos.getY() + 1.0));
+        double cz = Math.max(pos.getZ(), Math.min(eye.z, pos.getZ() + 1.0));
+        double dx = eye.x - cx;
+        double dy = eye.y - cy;
+        double dz = eye.z - cz;
         return dx * dx + dy * dy + dz * dz;
     }
 
-    private record EfficiencyKey(boolean toolMatch, boolean insta, double delta) {
+    private record EfficiencyKey(boolean toolMatch, boolean insta, float delta) {
     }
 }
