@@ -183,6 +183,15 @@ public class KekNuker extends Module {
                 .build()
         );
 
+    private final Setting<Boolean> debugSplit = this.sgPathfind
+        .add(
+            new BoolSetting.Builder()
+                .name("debug-split")
+                .description("Prints flat-schem split info to chat.")
+                .defaultValue(false)
+                .build()
+        );
+
     private final Setting<SortMode> sortMode = this.sgGeneral
         .add(
             new EnumSetting.Builder<SortMode>()
@@ -399,6 +408,30 @@ public class KekNuker extends Module {
         if (this.isPathfindEnabled()) {
             this.cancelPathing();
         }
+    }
+
+    @Override
+    public String getInfoString() {
+        SortMode mode = this.sortMode.get();
+
+        if (!mode.isFlatSchem() || !this.flatSplitCaptured) {
+            return null;
+        }
+
+        if (this.halfCrossing) {
+            return "crossing";
+        }
+
+        boolean first = this.flatActiveHalf == 1;
+        String side;
+
+        if (mode == SortMode.FlatFromRight || mode == SortMode.FlatFromLeft) {
+            side = first == (mode == SortMode.FlatFromRight) ? "right" : "left";
+        } else {
+            side = first == (mode == SortMode.FlatFromFront) ? "front" : "back";
+        }
+
+        return side + " @" + this.flatSplit;
     }
 
     @EventHandler
@@ -678,6 +711,10 @@ public class KekNuker extends Module {
                 if (this.halfCrossing) {
                     this.halfCrossing = false;
                     this.flatActiveHalf = -1;
+
+                    if (this.debugSplit.get()) {
+                        this.info("crossed, now sweeping second half");
+                    }
                 }
             } else if (!PathManagers.get().isPathing()) {
                 BlockPos standPos = this.findStandingPosForCandidate(this.chunkScanGoal);
@@ -1000,6 +1037,10 @@ public class KekNuker extends Module {
 
         this.flatSplit = (min + max) / 2;
         this.flatSplitCaptured = true;
+
+        if (this.debugSplit.get()) {
+            this.info("split=%d range=%d..%d dir=%s mode=%s", this.flatSplit, min, max, progress.getSerializedName(), this.sortMode.get().name());
+        }
     }
 
     private void resetFlatSplit() {
@@ -1019,17 +1060,29 @@ public class KekNuker extends Module {
         BlockPos target = this.findSecondHalfEdgeTarget();
 
         if (target == null) {
+            if (this.debugSplit.get()) {
+                this.info("second half: no target found");
+            }
+
             return;
         }
 
         BlockPos standPos = this.findStandingPosForCandidate(target);
 
         if (standPos == null) {
+            if (this.debugSplit.get()) {
+                this.info("second half: no standing pos, switching immediately");
+            }
+
             this.flatActiveHalf = -1;
             this.chunkScanRadius = 0;
             this.chunkScanRingIndex = 0;
             this.chunkScanRingBest = null;
             return;
+        }
+
+        if (this.debugSplit.get()) {
+            this.info("crossing to %s", target.toShortString());
         }
 
         this.halfCrossing = true;

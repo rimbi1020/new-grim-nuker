@@ -165,18 +165,17 @@ public class LitematicaCompatImpl implements LitematicaCompat {
 
     @Override
     public PlacementBounds getPlacementBounds() {
-        SchematicPlacement selected = DataManager.getSchematicPlacementManager().getSelectedSchematicPlacement();
-        List<SchematicPlacement> placements = selected != null
-            ? List.of(selected)
-            : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements();
-        int minX = Integer.MAX_VALUE;
-        int minY = Integer.MAX_VALUE;
-        int minZ = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE;
-        int maxY = Integer.MIN_VALUE;
-        int maxZ = Integer.MIN_VALUE;
+        if (mc.player == null) {
+            return null;
+        }
 
-        for (SchematicPlacement placement : placements) {
+        double px = mc.player.getX();
+        double py = mc.player.getY();
+        double pz = mc.player.getZ();
+        PlacementBounds best = null;
+        double bestDist = Double.MAX_VALUE;
+
+        for (SchematicPlacement placement : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements()) {
             if (placement == null) {
                 continue;
             }
@@ -186,6 +185,13 @@ public class LitematicaCompatImpl implements LitematicaCompat {
             if (subRegions == null) {
                 continue;
             }
+
+            int minX = Integer.MAX_VALUE;
+            int minY = Integer.MAX_VALUE;
+            int minZ = Integer.MAX_VALUE;
+            int maxX = Integer.MIN_VALUE;
+            int maxY = Integer.MIN_VALUE;
+            int maxZ = Integer.MIN_VALUE;
 
             for (Box box : subRegions.values()) {
                 if (box == null || box.getPos1() == null || box.getPos2() == null) {
@@ -199,12 +205,25 @@ public class LitematicaCompatImpl implements LitematicaCompat {
                 maxY = Math.max(maxY, Math.max(box.getPos1().getY(), box.getPos2().getY()));
                 maxZ = Math.max(maxZ, Math.max(box.getPos1().getZ(), box.getPos2().getZ()));
             }
+
+            if (minX > maxX) {
+                continue;
+            }
+
+            double cx = px < minX ? minX : Math.min(px, maxX + 1.0);
+            double cy = py < minY ? minY : Math.min(py, maxY + 1.0);
+            double cz = pz < minZ ? minZ : Math.min(pz, maxZ + 1.0);
+            double dx = px - cx;
+            double dy = py - cy;
+            double dz = pz - cz;
+            double dist = dx * dx + dy * dy + dz * dz;
+
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = new PlacementBounds(minX, minY, minZ, maxX, maxY, maxZ);
+            }
         }
 
-        if (minX > maxX) {
-            return null;
-        }
-
-        return new PlacementBounds(minX, minY, minZ, maxX, maxY, maxZ);
+        return best;
     }
 }
