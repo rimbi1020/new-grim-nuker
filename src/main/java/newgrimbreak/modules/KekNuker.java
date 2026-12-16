@@ -21,6 +21,10 @@ import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.utils.entity.Target;
+import meteordevelopment.meteorclient.utils.player.PlayerUtils;
+import meteordevelopment.meteorclient.utils.player.Rotations;
+import meteordevelopment.meteorclient.utils.player.SwingMode;
 import meteordevelopment.meteorclient.utils.render.color.Color;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.meteorclient.utils.world.BlockUtils;
@@ -29,6 +33,10 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.BlockPos.MutableBlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -89,6 +97,7 @@ public class KekNuker extends Module {
     private final SettingGroup sgGeneral = this.settings.getDefaultGroup();
     private final SettingGroup sgPathfind = this.settings.createGroup("Pathfind");
     private final SettingGroup sgFlat = this.settings.createGroup("Flat");
+    private final SettingGroup sgAura = this.settings.createGroup("Kill Aura");
     private final SettingGroup sgRender = this.settings.createGroup("Render");
 
     private final Setting<NukerMode> nukerMode = this.sgGeneral
@@ -264,6 +273,38 @@ public class KekNuker extends Module {
                 .build()
         );
 
+    private final Setting<Boolean> killAura = this.sgAura
+        .add(
+            new BoolSetting.Builder()
+                .name("kill-aura")
+                .description("Attacks any mob in range. Never attacks players.")
+                .defaultValue(false)
+                .build()
+        );
+
+    private final Setting<Double> auraRange = this.sgAura
+        .add(
+            new DoubleSetting.Builder()
+                .name("kill-aura-range")
+                .description("Attack range for kill aura.")
+                .defaultValue(3.5)
+                .min(1.0)
+                .max(6.0)
+                .decimalPlaces(1)
+                .visible(() -> this.killAura.get())
+                .build()
+        );
+
+    private final Setting<Boolean> auraRotate = this.sgAura
+        .add(
+            new BoolSetting.Builder()
+                .name("kill-aura-rotate")
+                .description("Rotates to the target before attacking.")
+                .defaultValue(true)
+                .visible(() -> this.killAura.get())
+                .build()
+        );
+
     private final Setting<Integer> flatYOffset = this.sgFlat
         .add(
             new IntSetting.Builder()
@@ -319,6 +360,7 @@ public class KekNuker extends Module {
     private boolean flatSplitCaptured;
     private int flatActiveHalf = 1;
     private boolean halfSwitchTried;
+    private boolean halfCrossing;
 
     private int chunkScanRadius = -1;
     private int chunkScanRingIndex;
@@ -364,6 +406,8 @@ public class KekNuker extends Module {
         if (mc.player == null || mc.level == null) {
             return;
         }
+
+        this.tickKillAura();
 
         if (KekMine.isEating()) {
             return;
@@ -412,6 +456,50 @@ public class KekNuker extends Module {
                 event.renderer.box(new AABB(pos), this.renderColor.get(), this.renderColor.get(), ShapeMode.Lines, 0);
             }
         }
+    }
+
+    private void tickKillAura() {
+        if (!this.killAura.get() || mc.player.getAttackStrengthScale(0.5f) < 1.0f) {
+            return;
+        }
+
+        Mob target = null;
+        double bestDist = Double.MAX_VALUE;
+
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (!(entity instanceof Mob mob) || !mob.isAlive() || mob.isRemoved() || mob.isInvulnerable()) {
+                continue;
+            }
+
+            AABB hitbox = mob.getBoundingBox();
+
+            if (!PlayerUtils.isWithin(
+                Mth.clamp(mc.player.getX(), hitbox.minX, hitbox.maxX),
+                Mth.clamp(mc.player.getY(), hitbox.minY, hitbox.maxY),
+                Mth.clamp(mc.player.getZ(), hitbox.minZ, hitbox.maxZ),
+                this.auraRange.get()
+            )) {
+                continue;
+            }
+
+            double dist = mc.player.distanceToSqr(mob);
+
+            if (dist < bestDist) {
+                bestDist = dist;
+                target = mob;
+            }
+        }
+
+        if (target == null) {
+            return;
+        }
+
+        if (this.auraRotate.get()) {
+            Rotations.rotate(Rotations.getYaw(target), Rotations.getPitch(target, Target.Body));
+        }
+
+        mc.gameMode.attack(mc.player, target);
+        SwingMode.Both.attackSwing(InteractionHand.MAIN_HAND);
     }
 
     private void rebuildTargets() {
@@ -586,6 +674,11 @@ public class KekNuker extends Module {
                 this.chunkScanRingBest = null;
                 this.chunkScanRadius = 0;
                 this.chunkScanRingIndex = 0;
+
+                if (this.halfCrossing) {
+                    this.halfCrossing = false;
+                    this.flatActiveHalf = -1;
+                }
             } else if (!PathManagers.get().isPathing()) {
                 BlockPos standPos = this.findStandingPosForCandidate(this.chunkScanGoal);
 
@@ -846,6 +939,10 @@ public class KekNuker extends Module {
             return false;
         }
 
+        if (this.halfCrossing) {
+            return true;
+        }
+
         if (!this.isInActiveHalf(pos)) {
             return true;
         }
@@ -910,6 +1007,7 @@ public class KekNuker extends Module {
         this.flatSplitCaptured = false;
         this.flatActiveHalf = 1;
         this.halfSwitchTried = false;
+        this.halfCrossing = false;
     }
 
     private void handleHalfExhaustion() {
@@ -918,26 +1016,31 @@ public class KekNuker extends Module {
         }
 
         this.halfSwitchTried = true;
-        BlockPos target = this.findOtherHalfTarget();
+        BlockPos target = this.findSecondHalfEdgeTarget();
 
         if (target == null) {
             return;
         }
 
-        this.flatActiveHalf = -1;
+        BlockPos standPos = this.findStandingPosForCandidate(target);
+
+        if (standPos == null) {
+            this.flatActiveHalf = -1;
+            this.chunkScanRadius = 0;
+            this.chunkScanRingIndex = 0;
+            this.chunkScanRingBest = null;
+            return;
+        }
+
+        this.halfCrossing = true;
         this.chunkScanRadius = 0;
         this.chunkScanRingIndex = 0;
         this.chunkScanRingBest = null;
         this.chunkScanGoal = target;
-
-        BlockPos standPos = this.findStandingPosForCandidate(target);
-
-        if (standPos != null) {
-            this.pathNear(standPos);
-        }
+        this.pathNear(standPos);
     }
 
-    private BlockPos findOtherHalfTarget() {
+    private BlockPos findSecondHalfEdgeTarget() {
         if (!LitematicaCompat.isLoaded() || !this.flatSplitCaptured) {
             return null;
         }
@@ -966,14 +1069,16 @@ public class KekNuker extends Module {
                 65536
             );
         boolean firstHigh = this.firstHalfIsHigh();
+        boolean secondHigh = !firstHigh;
         Direction progress = this.flatProgressDirection();
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
+        int bestProj = secondHigh ? Integer.MIN_VALUE : Integer.MAX_VALUE;
 
         for (BlockPos pos : candidates) {
             boolean high = this.projection(pos, progress) >= this.flatSplit;
 
-            if (high == firstHigh) {
+            if (high != secondHigh) {
                 continue;
             }
 
@@ -990,9 +1095,12 @@ public class KekNuker extends Module {
                 continue;
             }
 
+            int proj = this.projection(pos, progress);
             double dist = pos.distToLowCornerSqr(px, py, pz);
+            boolean moreOuter = secondHigh ? proj > bestProj : proj < bestProj;
 
-            if (dist < bestDist) {
+            if (moreOuter || proj == bestProj && dist < bestDist) {
+                bestProj = proj;
                 bestDist = dist;
                 best = pos;
             }
@@ -1142,7 +1250,7 @@ public class KekNuker extends Module {
         boolean progressIsRight = mode == SortMode.FlatFromRight || mode == SortMode.FlatFromLeft;
         Direction progress = progressIsRight ? this.flatRight : this.flatForward;
         Direction rowAxis = progressIsRight ? this.flatForward : this.flatRight;
-        boolean ascending = mode == SortMode.FlatFromLeft || mode == SortMode.FlatFromBack;
+        boolean ascending = (mode == SortMode.FlatFromLeft || mode == SortMode.FlatFromBack) != (this.flatActiveHalf == -1);
         Map<Integer, List<BlockPos>> rows = new HashMap<>();
 
         for (BlockPos pos : list) {
