@@ -368,6 +368,7 @@ public class KekNuker extends Module {
     private int flatSplit;
     private boolean flatSplitCaptured;
     private int flatActiveHalf = 1;
+    private int flatScanCooldown;
     private boolean halfSwitchTried;
     private boolean halfCrossing;
 
@@ -598,6 +599,10 @@ public class KekNuker extends Module {
             this.blocksToBreak.add(pos);
         }
 
+        if (this.sortMode.get().isFlatSchem() && !this.blocksToBreak.isEmpty()) {
+            this.keepCurrentFlatRow();
+        }
+
         if (this.nukerMode.get() == NukerMode.Flat) {
             this.sortFlat(this.blocksToBreak);
         } else {
@@ -605,6 +610,27 @@ public class KekNuker extends Module {
         }
 
         this.applyBelowFeetLast(this.blocksToBreak);
+    }
+
+    private void keepCurrentFlatRow() {
+        if (!this.flatSplitCaptured || this.halfCrossing) {
+            return;
+        }
+
+        Direction progress = this.flatProgressDirection();
+        boolean activeHigh = this.flatActiveHalf == 1 ? this.firstHalfIsHigh() : !this.firstHalfIsHigh();
+        int extreme = activeHigh ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+
+        for (BlockPos pos : this.blocksToBreak) {
+            int proj = this.projection(pos, progress);
+
+            if (activeHigh ? proj > extreme : proj < extreme) {
+                extreme = proj;
+            }
+        }
+
+        int bestProj = extreme;
+        this.blocksToBreak.removeIf(pos -> this.projection(pos, progress) != bestProj);
     }
 
     private void addFlatPositions() {
@@ -708,6 +734,11 @@ public class KekNuker extends Module {
         if (this.wasBreaking) {
             this.wasBreaking = false;
             this.resetPathfinding();
+        }
+
+        if (this.sortMode.get().isFlatSchem() && this.nukerMode.get() == NukerMode.Litematica) {
+            this.tickFlatSchemPathfinding();
+            return;
         }
 
         if (this.chunkScanGoal != null) {
@@ -1037,6 +1068,7 @@ public class KekNuker extends Module {
         this.flatActiveHalf = 1;
         this.halfSwitchTried = false;
         this.halfCrossing = false;
+        this.flatScanCooldown = 0;
     }
 
     private void handleHalfExhaustion() {
@@ -1081,36 +1113,87 @@ public class KekNuker extends Module {
         this.pathNear(standPos);
     }
 
+    private void tickFlatSchemPathfinding() {
+        if (this.chunkScanGoal != null) {
+            if (closestDistanceSq(mc.player.getEyePosition(), this.chunkScanGoal) <= this.range.get() * this.range.get()) {
+                this.cancelPathing();
+                this.chunkScanGoal = null;
+                this.chunkScanRingBest = null;
+
+                if (this.halfCrossing) {
+                    this.halfCrossing = false;
+                    this.flatActiveHalf = -1;
+
+                    if (this.debugSplit.get()) {
+                        this.info("crossed, now sweeping second half");
+                    }
+                }
+            } else if (!PathManagers.get().isPathing()) {
+                BlockPos standPos = this.findStandingPosForCandidate(this.chunkScanGoal);
+
+                if (standPos == null) {
+                    this.chunkScanGoal = null;
+                } else {
+                    this.pathNear(standPos);
+                }
+            }
+
+            return;
+        }
+
+        if (this.flatScanCooldown > 0) {
+            this.flatScanCooldown--;
+            return;
+        }
+
+        this.flatScanCooldown = 10;
+
+        boolean activeHigh = this.flatActiveHalf == 1 ? this.firstHalfIsHigh() : !this.firstHalfIsHigh();
+        BlockPos target = this.findHalfEdgeTarget(activeHigh);
+
+        if (target != null) {
+            BlockPos standPos = this.findStandingPosForCandidate(target);
+
+            if (standPos != null) {
+                this.chunkScanGoal = target;
+                this.pathNear(standPos);
+            }
+
+            return;
+        }
+
+        if (this.flatActiveHalf == 1 && !this.halfSwitchTried) {
+            this.handleHalfExhaustion();
+        }
+    }
+
     private BlockPos findSecondHalfEdgeTarget() {
-        if (!LitematicaCompat.isLoaded() || !this.flatSplitCaptured) {
+        if (!this.flatSplitCaptured) {
             return null;
         }
 
-        int scanRadius = (this.pathfindChunkRange.get() + 2) * 16;
-        int px = mc.player.getBlockX();
-        int py = mc.player.getBlockY();
-        int pz = mc.player.getBlockZ();
-        int minY = Math.max(mc.level.getMinY(), py - 48);
-        int maxY = Math.min(mc.level.getMinY() + mc.level.getHeight() - 1, py + 48);
+        return this.findHalfEdgeTarget(!this.firstHalfIsHigh());
+    }
 
-        List<BlockPos> candidates = LitematicaCompat.get()
-            .getWrongBlocksInBox(
-                new BlockPos(px - scanRadius, minY, pz - scanRadius),
-                new BlockPos(px + scanRadius, maxY, pz + scanRadius),
-                this.ignoreAir.get(),
-                65536
-            );
-        boolean firstHigh = this.firstHalfIsHigh();
-        boolean secondHigh = !firstHigh;
+    private BlockPos findHalfEdgeTarget(boolean high) {
+        List<BlockPos> candidates = this.getFlatSchemCandidates();
+
+        if (candidates.isEmpty()) {
+            return null;
+        }
+
         Direction progress = this.flatProgressDirection();
         BlockPos best = null;
         double bestDist = Double.MAX_VALUE;
-        int bestProj = secondHigh ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+        int bestProj = high ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+        int px = mc.player.getBlockX();
+        int py = mc.player.getBlockY();
+        int pz = mc.player.getBlockZ();
 
         for (BlockPos pos : candidates) {
-            boolean high = this.projection(pos, progress) >= this.flatSplit;
+            int proj = this.projection(pos, progress);
 
-            if (high != secondHigh) {
+            if ((proj >= this.flatSplit) != high) {
                 continue;
             }
 
@@ -1127,9 +1210,8 @@ public class KekNuker extends Module {
                 continue;
             }
 
-            int proj = this.projection(pos, progress);
             double dist = pos.distToLowCornerSqr(px, py, pz);
-            boolean moreOuter = secondHigh ? proj > bestProj : proj < bestProj;
+            boolean moreOuter = high ? proj > bestProj : proj < bestProj;
 
             if (moreOuter || proj == bestProj && dist < bestDist) {
                 bestProj = proj;
@@ -1139,6 +1221,27 @@ public class KekNuker extends Module {
         }
 
         return best;
+    }
+
+    private List<BlockPos> getFlatSchemCandidates() {
+        if (!LitematicaCompat.isLoaded() || mc.player == null || mc.level == null) {
+            return Collections.emptyList();
+        }
+
+        int scanRadius = (this.pathfindChunkRange.get() + 2) * 16;
+        int px = mc.player.getBlockX();
+        int py = mc.player.getBlockY();
+        int pz = mc.player.getBlockZ();
+        int minY = Math.max(mc.level.getMinY(), py - 48);
+        int maxY = Math.min(mc.level.getMinY() + mc.level.getHeight() - 1, py + 48);
+
+        return LitematicaCompat.get()
+            .getWrongBlocksInBox(
+                new BlockPos(px - scanRadius, minY, pz - scanRadius),
+                new BlockPos(px + scanRadius, maxY, pz + scanRadius),
+                this.ignoreAir.get(),
+                65536
+            );
     }
 
     private Direction flatProgressDirection() {
@@ -1225,6 +1328,7 @@ public class KekNuker extends Module {
         this.chunkScanRingIndex = 0;
         this.chunkScanGoal = null;
         this.chunkScanRingBest = null;
+        this.flatScanCooldown = 0;
     }
 
     private void sortFlat(List<BlockPos> list) {
