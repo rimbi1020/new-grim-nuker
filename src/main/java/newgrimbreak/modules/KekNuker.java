@@ -440,7 +440,13 @@ public class KekNuker extends Module {
             return;
         }
 
-        this.tickKillAura();
+        if (this.tickKillAura()) {
+            if (KekMine.kekStance != null) {
+                KekMine.kekStance.queue.clear();
+            }
+
+            return;
+        }
 
         if (KekMine.isEating()) {
             return;
@@ -491,9 +497,9 @@ public class KekNuker extends Module {
         }
     }
 
-    private void tickKillAura() {
-        if (!this.killAura.get() || mc.player.getAttackStrengthScale(0.5f) < 1.0f) {
-            return;
+    private boolean tickKillAura() {
+        if (!this.killAura.get()) {
+            return false;
         }
 
         Mob target = null;
@@ -524,15 +530,19 @@ public class KekNuker extends Module {
         }
 
         if (target == null) {
-            return;
+            return false;
         }
 
         if (this.auraRotate.get()) {
             Rotations.rotate(Rotations.getYaw(target), Rotations.getPitch(target, Target.Body));
         }
 
-        mc.gameMode.attack(mc.player, target);
-        SwingMode.Both.attackSwing(InteractionHand.MAIN_HAND);
+        if (mc.player.getAttackStrengthScale(0.5f) >= 1.0f) {
+            mc.gameMode.attack(mc.player, target);
+            SwingMode.Both.attackSwing(InteractionHand.MAIN_HAND);
+        }
+
+        return true;
     }
 
     private void rebuildTargets() {
