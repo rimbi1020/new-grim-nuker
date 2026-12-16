@@ -162,4 +162,49 @@ public class LitematicaCompatImpl implements LitematicaCompat {
         LayerRange renderRange = DataManager.getRenderLayerRange();
         return renderRange == null || renderRange.isPositionWithinRange(pos);
     }
+
+    @Override
+    public PlacementBounds getPlacementBounds() {
+        SchematicPlacement selected = DataManager.getSchematicPlacementManager().getSelectedSchematicPlacement();
+        List<SchematicPlacement> placements = selected != null
+            ? List.of(selected)
+            : DataManager.getSchematicPlacementManager().getAllSchematicsPlacements();
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+
+        for (SchematicPlacement placement : placements) {
+            if (placement == null) {
+                continue;
+            }
+
+            Map<String, Box> subRegions = placement.getSubRegionBoxes(RequiredEnabled.ANY);
+
+            if (subRegions == null) {
+                continue;
+            }
+
+            for (Box box : subRegions.values()) {
+                if (box == null || box.getPos1() == null || box.getPos2() == null) {
+                    continue;
+                }
+
+                minX = Math.min(minX, Math.min(box.getPos1().getX(), box.getPos2().getX()));
+                minY = Math.min(minY, Math.min(box.getPos1().getY(), box.getPos2().getY()));
+                minZ = Math.min(minZ, Math.min(box.getPos1().getZ(), box.getPos2().getZ()));
+                maxX = Math.max(maxX, Math.max(box.getPos1().getX(), box.getPos2().getX()));
+                maxY = Math.max(maxY, Math.max(box.getPos1().getY(), box.getPos2().getY()));
+                maxZ = Math.max(maxZ, Math.max(box.getPos1().getZ(), box.getPos2().getZ()));
+            }
+        }
+
+        if (minX > maxX) {
+            return null;
+        }
+
+        return new PlacementBounds(minX, minY, minZ, maxX, maxY, maxZ);
+    }
 }

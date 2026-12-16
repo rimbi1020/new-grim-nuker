@@ -181,6 +181,8 @@ public class KekNuker extends Module {
                 .description("Target order. Flat schem modes sort Litematica targets in rows from the chosen side and force pathfinding.")
                 .defaultValue(SortMode.Efficient)
                 .onChanged(mode -> {
+                    this.resetFlatSplit();
+
                     if (!mode.isFlatSchem()) {
                         return;
                     }
@@ -313,6 +315,10 @@ public class KekNuker extends Module {
     private boolean flatSweepX = true;
     private Direction flatForward = Direction.NORTH;
     private Direction flatRight = Direction.EAST;
+    private int flatSplit;
+    private boolean flatSplitCaptured;
+    private int flatActiveHalf = 1;
+    private boolean halfSwitchTried;
 
     private int chunkScanRadius = -1;
     private int chunkScanRingIndex;
@@ -333,6 +339,7 @@ public class KekNuker extends Module {
         this.wasBreaking = false;
         this.resetPathfinding();
         this.captureFlatDirection();
+        this.resetFlatSplit();
         this.updateFlatAxis();
     }
 
@@ -421,6 +428,10 @@ public class KekNuker extends Module {
                     );
                 }
             }
+        }
+
+        if (this.sortMode.get().isFlatSchem() && !this.flatSplitCaptured) {
+            this.captureFlatSplit();
         }
 
         Vec3 eye = mc.player.getEyePosition();
@@ -542,7 +553,7 @@ public class KekNuker extends Module {
 
         this.applyBelowFeetLast(queueList);
 
-        if (this.sortMode.get().isFlatSchem() && this.flatSkipRow.get()) {
+        if (this.sortMode.get().isFlatSchem()) {
             queueList.removeIf(this::isFlatSchemFiltered);
         }
 
@@ -595,6 +606,12 @@ public class KekNuker extends Module {
         }
 
         int maxChunkRadius = this.pathfindChunkRange.get();
+
+        if (this.chunkScanRadius > maxChunkRadius) {
+            this.handleHalfExhaustion();
+            return;
+        }
+
         ChunkPos playerChunk = mc.player.chunkPosition();
 
         for (int i = 0; i < this.chunksPerTick.get() && this.chunkScanRadius <= maxChunkRadius && this.chunkScanGoal == null; i++) {
@@ -825,12 +842,163 @@ public class KekNuker extends Module {
     }
 
     private boolean isFlatSchemFiltered(BlockPos pos) {
-        if (!this.sortMode.get().isFlatSchem() || !this.flatSkipRow.get()) {
+        if (!this.sortMode.get().isFlatSchem()) {
+            return false;
+        }
+
+        if (!this.isInActiveHalf(pos)) {
+            return true;
+        }
+
+        if (!this.flatSkipRow.get()) {
             return false;
         }
 
         Direction progress = this.flatProgressDirection();
         return this.projection(pos, progress) == this.projection(mc.player.blockPosition(), progress);
+    }
+
+    private boolean isInActiveHalf(BlockPos pos) {
+        if (!this.flatSplitCaptured) {
+            return true;
+        }
+
+        boolean high = this.projection(pos, this.flatProgressDirection()) >= this.flatSplit;
+        boolean wantHigh = this.flatActiveHalf == 1 ? this.firstHalfIsHigh() : !this.firstHalfIsHigh();
+        return high == wantHigh;
+    }
+
+    private boolean firstHalfIsHigh() {
+        SortMode mode = this.sortMode.get();
+        return mode == SortMode.FlatFromRight || mode == SortMode.FlatFromFront;
+    }
+
+    private void captureFlatSplit() {
+        Direction progress = this.flatProgressDirection();
+        int min = Integer.MAX_VALUE;
+        int max = Integer.MIN_VALUE;
+
+        if (LitematicaCompat.isLoaded()) {
+            LitematicaCompat.PlacementBounds bounds = LitematicaCompat.get().getPlacementBounds();
+
+            if (bounds != null) {
+                int p1 = bounds.minX() * progress.getStepX() + bounds.minZ() * progress.getStepZ();
+                int p2 = bounds.maxX() * progress.getStepX() + bounds.maxZ() * progress.getStepZ();
+                min = Math.min(p1, p2);
+                max = Math.max(p1, p2);
+            }
+        }
+
+        if (min > max) {
+            for (BlockPos pos : this.nukerPositions) {
+                int proj = this.projection(pos, progress);
+                min = Math.min(min, proj);
+                max = Math.max(max, proj);
+            }
+        }
+
+        if (min > max) {
+            return;
+        }
+
+        this.flatSplit = (min + max) / 2;
+        this.flatSplitCaptured = true;
+    }
+
+    private void resetFlatSplit() {
+        this.flatSplit = 0;
+        this.flatSplitCaptured = false;
+        this.flatActiveHalf = 1;
+        this.halfSwitchTried = false;
+    }
+
+    private void handleHalfExhaustion() {
+        if (!this.sortMode.get().isFlatSchem() || this.flatActiveHalf != 1 || this.halfSwitchTried) {
+            return;
+        }
+
+        this.halfSwitchTried = true;
+        BlockPos target = this.findOtherHalfTarget();
+
+        if (target == null) {
+            return;
+        }
+
+        this.flatActiveHalf = -1;
+        this.chunkScanRadius = 0;
+        this.chunkScanRingIndex = 0;
+        this.chunkScanRingBest = null;
+        this.chunkScanGoal = target;
+
+        BlockPos standPos = this.findStandingPosForCandidate(target);
+
+        if (standPos != null) {
+            this.pathNear(standPos);
+        }
+    }
+
+    private BlockPos findOtherHalfTarget() {
+        if (!LitematicaCompat.isLoaded() || !this.flatSplitCaptured) {
+            return null;
+        }
+
+        int scanRadius = (this.pathfindChunkRange.get() + 2) * 16;
+        int px = mc.player.getBlockX();
+        int py = mc.player.getBlockY();
+        int pz = mc.player.getBlockZ();
+        int minY;
+        int maxY;
+        LitematicaCompat.PlacementBounds bounds = LitematicaCompat.get().getPlacementBounds();
+
+        if (bounds != null) {
+            minY = bounds.minY();
+            maxY = bounds.maxY();
+        } else {
+            minY = Math.max(mc.level.getMinY(), py - 32);
+            maxY = Math.min(mc.level.getMinY() + mc.level.getHeight() - 1, py + 32);
+        }
+
+        List<BlockPos> candidates = LitematicaCompat.get()
+            .getWrongBlocksInBox(
+                new BlockPos(px - scanRadius, minY, pz - scanRadius),
+                new BlockPos(px + scanRadius, maxY, pz + scanRadius),
+                this.ignoreAir.get(),
+                65536
+            );
+        boolean firstHigh = this.firstHalfIsHigh();
+        Direction progress = this.flatProgressDirection();
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+
+        for (BlockPos pos : candidates) {
+            boolean high = this.projection(pos, progress) >= this.flatSplit;
+
+            if (high == firstHigh) {
+                continue;
+            }
+
+            BlockState state = mc.level.getBlockState(pos);
+
+            if (state.isAir() || !state.getFluidState().isEmpty() || !BlockUtils.canBreak(pos)) {
+                continue;
+            }
+
+            if (!this.applyLayerFilter(pos)
+                || this.avoidSpillingLiquid.get() && this.isLiquidTouching(pos)
+                || !this.applyListFilter(state)
+                || !this.hasGroundBelow(pos, 8)) {
+                continue;
+            }
+
+            double dist = pos.distToLowCornerSqr(px, py, pz);
+
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = pos;
+            }
+        }
+
+        return best;
     }
 
     private Direction flatProgressDirection() {

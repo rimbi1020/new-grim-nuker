@@ -11,6 +11,11 @@ public interface LitematicaCompat {
 
     boolean isPositionInRenderLayer(BlockPos pos);
 
+    PlacementBounds getPlacementBounds();
+
+    record PlacementBounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+    }
+
     static boolean isLoaded() {
         return Holder.INSTANCE != null;
     }
