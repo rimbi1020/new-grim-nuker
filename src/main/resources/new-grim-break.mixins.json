@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "package": "newgrimbreak.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "MultiPlayerGameModeMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

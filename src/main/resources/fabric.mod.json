@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "new-grim-break",
+  "version": "${version}",
+  "name": "New Grim Break",
+  "description": "Kek Mine ported from Musheor with a New Grim Break toggle (Lambda PR #390 decoy-based doublebreak).",
+  "authors": [
+    "local"
+  ],
+  "license": "CC0-1.0",
+  "environment": "client",
+  "accessWidener": "newgrim-break.classtweaker",
+  "entrypoints": {
+    "meteor": [
+      "newgrimbreak.NewGrimBreakAddon"
+    ]
+  },
+  "mixins": [
+    "new-grim-break.mixins.json"
+  ],
+  "custom": {
+    "meteor-client:color": "225,25,25",
+    "modmenu": {
+      "parent": {
+        "id": "meteor-client"
+      }
+    }
+  },
+  "depends": {
+    "java": ">=${jdk_version}",
+    "minecraft": "${minecraft_version}",
+    "meteor-client": "*"
+  }
+}
